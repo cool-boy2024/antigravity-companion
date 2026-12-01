@@ -1,6 +1,6 @@
 # Antigravity 接入说明
 
-核实日期：2026-11-26。Gravity Companion 是使用官方生命周期 hooks 的原生插件，仪表盘在本机浏览器运行。它不向 Antigravity 窗口注入界面，也不修改应用安装包。
+核实日期：2026-12-01。Gravity Companion 是使用官方生命周期 hooks 的原生插件，仪表盘在本机浏览器运行。它不向 Antigravity 窗口注入界面，也不修改应用安装包。
 
 ## 安装和启用
 
@@ -71,7 +71,7 @@ node ./src/cli.js hook PostToolUse
 }
 ```
 
-输入通过 stdin 传入 JSON，字段使用 camelCase。常用字段是 `conversationId`、`workspacePaths`、`modelName`、`toolCall`、`stepIdx`、`error`。采集器仅保存所需的元数据，工具参数和原始错误正文不进入事件记录。它不读取 `transcriptPath` 指向的会话文件，也不保存 `lastUserInput`。
+输入通过 stdin 传入 JSON，字段使用 camelCase。常用字段是 `conversationId`、`workspacePaths`、`modelName`、`toolCall`、`stepIdx`、`error`。采集器仅保存所需的元数据，工具参数和原始错误正文不进入事件记录。它不读取 `transcriptPath` 指向的会话文件，也不保存 `lastUserInput`。对 `Stop` 另存已识别的停止原因，并把可选 `error` 转成布尔值；未知停止原因归为空值，避免把任意文本写入事件。
 
 hook 的 stdout 是宿主协议通道，只输出 `{}`；运行日志写 stderr。本项目采集 `SessionStart`、`PreInvocation`、`PostToolUse`、`PostInvocation`、`Stop`，不注册参与权限决策的 `PreToolUse`，不通过 `Stop` 延长任务，也不修改请求参数。
 
@@ -82,6 +82,8 @@ hook 的 stdout 是宿主协议通道，只输出 `{}`；运行日志写 stderr�
 本项目自己的验证执行器可以记录显式执行命令的退出状态与工作区文件状态。用户手工记录的结果也应标出来源。无法取得证据时，验收记录保留“未验证”或“未知”。
 
 `Stop.fullyIdle` 为 `false` 时，可能仍有后台命令或异步任务；`terminationReason` 也可能是错误或步数上限。收到 `Stop` 不能直接标记任务成功。`PostInvocation` 只是一次模型调用结束，同样不能代表整个任务完成。
+
+本项目识别 `model_stop`、`max_steps_exceeded` 和 `error`，这三个值来自官方文档示例，不是对未来所有停止原因的封闭枚举。出现错误或步数上限时，会话显示“需要查看”，即使 `fullyIdle` 为 `true` 也不会显示成普通空闲。最近五分钟的事件报告后台仍有任务时，界面保留活跃计数；超过观察窗口只保留历史说明，提示当前后台状态待确认。后续收到新活动会清除这次终止提示；历史记录仍保留元数据，验证收据始终由独立运行器产生。旧版事件没有停止原因时保持可读，不推测丢失的原因。
 
 ## 账户和兼容性
 

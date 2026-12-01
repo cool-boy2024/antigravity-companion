@@ -4,7 +4,12 @@
   const $ = (id) => document.getElementById(id);
   const labels = { workbench: '工作台', activity: '会话动态', competitors: '竞品观察', guide: '使用说明' };
   const verdicts = { passed: '已通过', failed: '失败', stale: '已过期', unverified: '未验证' };
-  const sessionLabels = { working: '正在工作', idle: '本轮已停止', background: '后台仍在运行', unknown: '状态待确认' };
+  const sessionLabels = { working: '正在工作', idle: '本轮已停止', background: '后台仍在运行', unknown: '状态待确认', 'needs-attention': '需要查看' };
+  const stopReasonLabels = { model_stop: '模型结束本轮', max_steps_exceeded: '达到步数上限', error: '宿主报告错误终止' };
+  function hasRecentBackground(session) {
+    const age = Date.now() - Date.parse(session.lastEventAt);
+    return session.fullyIdle === false && age >= 0 && age <= 5 * 60_000;
+  }
   const eventLabels = { SessionStart: '会话开始', PreInvocation: '开始模型调用', PostInvocation: '模型调用结束', PostToolUse: '工具调用结束', Stop: '执行循环停止' };
   let currentView = 'workbench';
   let selectedId = null;
@@ -240,6 +245,10 @@
         stats.append(item);
       }
       card.append(stats, element('p', 'session-updated', `最近事件 ${timeLabel(session.lastEventAt, true)}`));
+      if (stopReasonLabels[session.terminationReason]) card.append(element('p', 'session-updated', stopReasonLabels[session.terminationReason]));
+      if (session.status === 'needs-attention' && session.fullyIdle === false) card.append(element('p', 'session-updated', hasRecentBackground(session)
+        ? '最近一次事件报告后台仍有任务，终止原因需要查看。'
+        : '停止时曾有后台任务；长时间没有新事件，当前后台状态需确认。'));
       $('sessions-list').append(card);
     }
     const events = [...(state.events || [])].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 60);
@@ -251,7 +260,8 @@
       const detail = element('div');
       detail.append(element('p', 'event-title', `${eventLabels[event.eventName] || event.eventName}${event.hasError ? ' · 观察到错误' : ''}`));
       detail.append(element('p', 'session-id', event.conversationId || '会话标识未知'));
-      row.append(detail, element('span', 'event-tool', event.toolName || (event.fullyIdle === false ? '后台仍有任务' : '')));
+      const stopDetail = [stopReasonLabels[event.terminationReason], event.fullyIdle === false ? '后台仍有任务' : ''].filter(Boolean).join(' · ');
+      row.append(detail, element('span', 'event-tool', event.toolName || stopDetail));
       $('events-list').append(row);
     }
     $('activity-updated').textContent = `本地刷新于 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
@@ -261,7 +271,7 @@
     $('workspace-name').textContent = state.workspaceName || '当前工作区';
     $('task-total').textContent = String(state.tasks.length);
     $('check-total').textContent = String(state.tasks.reduce((sum, task) => sum + (task.checks?.length || 0), 0));
-    $('active-total').textContent = String((state.activity?.sessions || []).filter((session) => session.status === 'working' || session.status === 'background').length);
+    $('active-total').textContent = String((state.activity?.sessions || []).filter((session) => session.status === 'working' || session.status === 'background' || (session.status === 'needs-attention' && hasRecentBackground(session))).length);
     if (!selectedId && !draftMode && state.tasks.length) {
       selectedId = [...state.tasks].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0].id;
       fillEditor(getCurrentTask());
