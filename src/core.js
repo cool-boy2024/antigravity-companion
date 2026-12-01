@@ -9,6 +9,7 @@ const exec = promisify(execFile);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const HASH = /^[0-9a-f]{64}$/;
 const EVENTS = new Set(['SessionStart', 'PreInvocation', 'PostInvocation', 'PostToolUse', 'Stop']);
+const TERMINATION_REASONS = new Set(['model_stop', 'max_steps_exceeded', 'error']);
 const FIELDS = ['title', 'goal', 'constraints', 'decisions', 'nextSteps'];
 const MAX_TASKS = 500;
 const MAX_EVENTS = 2000;
@@ -243,8 +244,9 @@ function eventValue(eventName, payload, clock = new Date().toISOString()) {
     id: randomUUID(), eventName, conversationId,
     modelName: typeof payload.modelName === 'string' && /^[a-zA-Z0-9._:/-]{1,120}$/.test(payload.modelName) ? payload.modelName : 'unknown',
     toolName: eventName === 'PostToolUse' && typeof payload.toolCall?.name === 'string' && /^[a-zA-Z0-9_.:-]{1,120}$/.test(payload.toolCall.name) ? payload.toolCall.name : null,
-    hasError: eventName === 'PostToolUse' && (typeof payload.error === 'string' ? payload.error.trim().length > 0 : payload.error != null && payload.error !== false),
+    hasError: (eventName === 'PostToolUse' || eventName === 'Stop') && (typeof payload.error === 'string' ? payload.error.trim().length > 0 : payload.error != null && payload.error !== false),
     fullyIdle: eventName === 'Stop' && typeof payload.fullyIdle === 'boolean' ? payload.fullyIdle : null,
+    terminationReason: eventName === 'Stop' && TERMINATION_REASONS.has(payload.terminationReason) ? payload.terminationReason : null,
     createdAt: clock,
   };
   return result;
@@ -276,7 +278,7 @@ export async function readState(workspace) {
     catch (error) { if (error.code === 'ENOENT') continue; throw new Error('Local event store contains an unreadable record'); }
     if (value.id !== file.slice(0, -5) || !UUID.test(value.id)) throw new Error('Invalid stored event identifier');
     // Reconstruct a strict allowlist even when a record was edited outside this application.
-    const clean = eventValue(value.eventName, { conversationId: value.conversationId, modelName: value.modelName, toolCall: { name: value.toolName }, error: value.hasError ? true : null, fullyIdle: value.fullyIdle }, date(value.createdAt, 'event date'));
+    const clean = eventValue(value.eventName, { conversationId: value.conversationId, modelName: value.modelName, toolCall: { name: value.toolName }, error: value.hasError === true ? true : null, fullyIdle: value.fullyIdle, terminationReason: value.terminationReason }, date(value.createdAt, 'event date'));
     events.push({ ...clean, id: value.id });
   }
   events.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
@@ -411,10 +413,17 @@ export function summarizeEvents(events, now = Date.now()) {
   const sessions = new Map();
   const ordered = [...events].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   for (const event of ordered) {
-    const session = sessions.get(event.conversationId) || { id: event.conversationId, model: event.modelName, status: 'unknown', lastEventAt: event.createdAt, toolCount: 0, errorCount: 0 };
+    const session = sessions.get(event.conversationId) || { id: event.conversationId, model: event.modelName, status: 'unknown', lastEventAt: event.createdAt, toolCount: 0, errorCount: 0, terminationReason: null, fullyIdle: null };
     session.model = event.modelName; session.lastEventAt = event.createdAt;
-    if (event.eventName === 'Stop') session.status = event.fullyIdle === false ? 'background' : event.fullyIdle === true ? 'idle' : 'unknown';
-    else if (event.eventName === 'PostInvocation') session.status = 'unknown';
+    session.terminationReason = event.eventName === 'Stop' && TERMINATION_REASONS.has(event.terminationReason) ? event.terminationReason : null;
+    session.fullyIdle = event.eventName === 'Stop' && typeof event.fullyIdle === 'boolean' ? event.fullyIdle : null;
+    if (event.eventName === 'Stop') {
+      const stoppedWithError = event.hasError === true || session.terminationReason === 'error';
+      session.status = stoppedWithError || session.terminationReason === 'max_steps_exceeded'
+        ? 'needs-attention'
+        : event.fullyIdle === false ? 'background' : event.fullyIdle === true ? 'idle' : 'unknown';
+      if (stoppedWithError) session.errorCount++;
+    } else if (event.eventName === 'PostInvocation') session.status = 'unknown';
     else session.status = 'working';
     if (event.eventName === 'PostToolUse') { session.toolCount++; if (event.hasError) session.errorCount++; }
     sessions.set(session.id, session);
@@ -424,7 +433,15 @@ export function summarizeEvents(events, now = Date.now()) {
     const recent = ordered.filter(event => event.conversationId === session.id && now - Date.parse(event.createdAt) <= 10 * 60_000);
     const errors = recent.filter(event => event.eventName === 'PostToolUse' && event.hasError);
     if (errors.length >= 3) alerts.push({ level: 'warning', message: `最近 10 分钟观察到 ${errors.length} 次工具错误，请查看宿主输出；尚不能据此确认原因。`, sessionId: session.id });
-    if (session.status !== 'idle' && now - Date.parse(session.lastEventAt) > 5 * 60_000) {
+    if (session.status === 'needs-attention') {
+      alerts.push({
+        level: 'warning',
+        message: session.terminationReason === 'max_steps_exceeded'
+          ? '会话达到最大步数限制而终止，请在宿主中检查进度并决定是否继续。此事件不代表测试通过。'
+          : '会话因错误或携带错误标记而终止，请在宿主中检查错误详情。原始错误内容未被记录，此事件不代表测试通过。',
+        sessionId: session.id,
+      });
+    } else if (session.status !== 'idle' && now - Date.parse(session.lastEventAt) > 5 * 60_000) {
       session.status = 'unknown';
       alerts.push({ level: 'info', message: '超过 5 分钟未观察到新事件。可能仍在思考、离线或 hooks 未连接，请在宿主中确认。', sessionId: session.id });
     }

@@ -49,8 +49,21 @@ function request(url, endpoint, { method = 'GET', headers = {}, body } = {}) {
   });
 }
 
+function runCli(args, input = '') {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', code => code === 0 ? resolve(stdout) : reject(new Error(`CLI exited ${code}: ${stderr}`)));
+    child.stdin.end(input);
+  });
+}
+
 test('real local HTTP server protects state and preserves evidence boundaries', async t => {
-  const { url, token } = await launch(t);
+  const { workspace, url, token } = await launch(t);
   const auth = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
   let task;
 
@@ -141,5 +154,34 @@ test('real local HTTP server protects state and preserves evidence boundaries', 
     assert.equal((await request(url, '/api/tasks', { method: 'POST', headers: auth, body: '{invalid' })).status, 400);
     assert.equal((await request(url, '/api/tasks', { method: 'POST', headers: auth, body: { title: 'x'.repeat(270000) } })).status, 413);
     assert.equal((await request(url, '/api/state', { headers: auth })).data.tasks.length, before);
+  });
+
+  await t.test('real hook Stop events reach HTTP as attention states without error content or test proof', async () => {
+    await runCli(['init', '--workspace', workspace]);
+    for (const [id, reason, fullyIdle, error] of [
+      ['failed-stop-http', 'error', true, 'PRIVATE_STOP_ERROR'],
+      ['limit-stop-http', 'max_steps_exceeded', false, ''],
+    ]) {
+      const stdout = await runCli(['hook', 'Stop'], JSON.stringify({
+        conversationId: id, workspacePaths: [workspace], terminationReason: reason, fullyIdle, error,
+        lastUserInput: 'PRIVATE_PROMPT', transcriptPath: '/PRIVATE_TRANSCRIPT',
+      }));
+      assert.deepEqual(JSON.parse(stdout), {});
+    }
+    const response = await request(url, '/api/state', { headers: auth });
+    assert.equal(response.status, 200);
+    const failed = response.data.activity.sessions.find(session => session.id === 'failed-stop-http');
+    assert.equal(failed.status, 'needs-attention');
+    assert.equal(failed.terminationReason, 'error');
+    assert.equal(failed.fullyIdle, true);
+    assert.equal(failed.errorCount, 1);
+    const limited = response.data.activity.sessions.find(session => session.id === 'limit-stop-http');
+    assert.equal(limited.status, 'needs-attention');
+    assert.equal(limited.terminationReason, 'max_steps_exceeded');
+    assert.equal(limited.fullyIdle, false);
+    assert.equal(limited.errorCount, 0);
+    assert.equal(response.data.activity.alerts.length, 2);
+    assert.ok(!response.text.includes('PRIVATE_'));
+    assert.ok(response.data.tasks.every(item => item.receipt.status === 'unverified'));
   });
 });
